@@ -529,34 +529,46 @@ end
     ; ---- プロンプトからホスト名を取得 ----
 
     mpause  500
-    flushrecv
     sendln  ""
-    recvln
-
-    if  result  =  0  then
-        ERROR_CODE  =  50
-        ERRMSG_STR  =  "ログイン後のプロンプト待ちでタイムアウトしました"
-        goto  ERROR_EXIT
-    endif
-
-    TMP_STR  =  inputstr
 
     if  PROMPT_TYPE  =  2  then
-        strscan  TMP_STR  "#"
+        SCAN_CHAR  =  "#"
     else
-        strscan  TMP_STR  ">"
+        SCAN_CHAR  =  ">"
     endif
 
-    if  result  =  0  then
-        ERROR_CODE  =  60
-        ERRMSG_STR  =  "ログイン後のプロンプト文字列取得に失敗しました"
-        goto  ERROR_EXIT
-    endif
+    ; プロンプト文字を含む行が来るまで最大3行読む
+    TMP_POS  =  0
+    PROMPT_TRY  =  0
+
+    while  TMP_POS  =  0
+
+        recvln
+        if  result  =  0  then
+            ERROR_CODE  =  50
+            ERRMSG_STR  =  "ログイン後のプロンプト待ちでタイムアウトしました"
+            goto  ERROR_EXIT
+        endif
+
+        TMP_STR  =  inputstr
+        strscan  TMP_STR  SCAN_CHAR
+        TMP_POS  =  result
+
+        PROMPT_TRY  =  PROMPT_TRY + 1
+        if  TMP_POS  =  0  then
+            if  PROMPT_TRY  >=  3  then
+                ERROR_CODE  =  60
+                ERRMSG_STR  =  "ログイン後のプロンプト文字列取得に失敗しました"
+                goto  ERROR_EXIT
+            endif
+        endif
+
+    endwhile
 
     if  PROMPT_TYPE  =  3  then
 
         ; QX:  <host>  /  [host]  /  [host-
-        TMP_N  =  result - 2
+        TMP_N  =  TMP_POS - 2
         strcopy  TMP_STR  2  TMP_N  PROMPT_STR
 
         PROMPT_STR1  =  "<"
@@ -572,7 +584,7 @@ end
     else
 
         ; Cisco / IX:  host>  host#  host(
-        TMP_N  =  result - 1
+        TMP_N  =  TMP_POS - 1
         strcopy  TMP_STR  1  TMP_N  PROMPT_STR
 
         PROMPT_STR1  =  PROMPT_STR
