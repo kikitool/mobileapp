@@ -1,0 +1,1060 @@
+﻿; ==========================================================================
+;  ログ収集マクロ (Main/Sub 統合版)
+;
+;  引数なしで起動   : Main として動作 (対象一覧を読み込み、本ファイル自身を
+;                     Sub として複数起動する)
+;  引数ありで起動   : Sub として動作 (1台分のログ取得)
+;
+;  ※ 文字コードは UTF-8 (BOM 付き) で保存すること (Tera Term 5.x 用)
+;     Tera Term 5 はマクロ内部を UTF-8 で扱う。BOM なしや Shift_JIS だと
+;     文字コードの自動判定を誤り、日本語を含む文字列が化ける場合がある。
+;     ※ Tera Term 4.87 など 4.10x より前では UTF-8 のマクロは読めない。
+; ==========================================================================
+
+
+; ---- 設定 (Main) ----
+
+TERATERMEXEC_MAX  =  5          ; 同時に開く teraterm の最大数
+
+USERNAME_DEFAULT   =  "Dummy"   ; 対象リストに記載がない場合のデフォルト (空にしないこと)
+PASSWD_DEFAULT     =  "Dummy"
+ENAPASSWD_DEFAULT  =  "Dummy"
+
+LOGFOLDER   =  "LOG"
+LISTFOLDER  =  "LIST"
+CMDFOLDER   =  "CMD"
+FLGFOLDER   =  "FLG"
+
+; ---- 設定 (Sub) ----
+
+CONNECT_OPT   =  ":22 /ssh /2 /auth=password"
+TIMEOUT_OPT   =  "/timeout=30"
+LOGIN_TIMEOUT =  30             ; ログイン処理の待ち時間(秒)
+CMD_TIMEOUT   =  600            ; 各コマンド実行の待ち時間(秒) ※0にすると無限待ちになるので非推奨
+RETRY_MAX     =  10             ; フラグ削除・ログオープンのリトライ回数
+
+MSGTITLE_STR  =  "teraterm"
+
+
+; ---- 共通初期設定 ----
+
+; 基準フォルダ (LIST / CMD / LOG / FLG の置き場) = 本マクロのあるフォルダ。
+; getdir (カレントディレクトリ) だけに頼らず、param1 (マクロのパス) から求める。
+; 結果は CURDIR_FULLPATH (末尾に "\" 付き)、PARAM1_ABS (param1 が絶対パスなら 1)
+
+call  SUB_GETBASEDIR
+
+
+; ---- 起動モード判定 ----
+
+strlen  param2
+if  result  =  0  then
+    goto  MAIN_MODE
+else
+    goto  SUB_MODE
+endif
+
+
+
+; ##########################################################################
+;  MAIN
+; ##########################################################################
+:MAIN_MODE
+
+    strdim  LISTMENU  100
+
+    ; ---- 自分自身のフルパス (Sub として起動するため) ----
+
+    TTL_FULLPATH  =  param1
+    if  PARAM1_ABS  =  0  then
+        TTL_FULLPATH  =  CURDIR_FULLPATH
+        strconcat  TTL_FULLPATH  param1
+    endif
+
+
+    ; ---- ttpmacro.exe の確認 ----
+
+    getttdir  TTPMACRO_EXEC
+    strlen  TTPMACRO_EXEC
+    TMP_LEN  =  result
+    strcopy  TTPMACRO_EXEC  TMP_LEN  1  TMP_CH
+    strcompare  TMP_CH  "\"
+    if  result  <>  0  then
+        strconcat  TTPMACRO_EXEC  "\"
+    endif
+    strconcat  TTPMACRO_EXEC  "ttpmacro.exe"
+    filesearch  TTPMACRO_EXEC
+    if  result  =  0  then
+        messagebox  "ttpmacro.exe が見つかりません。"  MSGTITLE_STR
+        end
+    endif
+
+
+    ; ---- ログフォルダ (なければ作成) ----
+
+    FOLDER_NAME  =  LOGFOLDER
+    call  SUB_FOLDERPATH
+    LOGFOLDER_FULLPATH  =  FOLDER_FULLPATH
+    call  SUB_ENSUREFOLDER
+
+
+    ; ---- 実行フラグフォルダ (なければ作成) ----
+
+    FOLDER_NAME  =  FLGFOLDER
+    call  SUB_FOLDERPATH
+    FLGFOLDER_FULLPATH  =  FOLDER_FULLPATH
+    call  SUB_ENSUREFOLDER
+
+    FLGFILE_FINDSTR  =  FLGFOLDER_FULLPATH
+    strconcat  FLGFILE_FINDSTR  "\*.txt"
+
+
+    ; ---- 前回の残りフラグを削除 ----
+
+    findfirst  DHANDLE  FLGFILE_FINDSTR  TMPSTR
+    while  result
+        TMPSTR_FULLPATH  =  FLGFOLDER_FULLPATH
+        strconcat  TMPSTR_FULLPATH  "\"
+        strconcat  TMPSTR_FULLPATH  TMPSTR
+        filedelete  TMPSTR_FULLPATH
+        findnext  DHANDLE  TMPSTR
+    endwhile
+    findclose  DHANDLE
+    mpause  500
+
+
+    ; ---- 対象一覧フォルダ (必須) ----
+
+    FOLDER_NAME  =  LISTFOLDER
+    call  SUB_FOLDERPATH
+    LISTFOLDER_FULLPATH  =  FOLDER_FULLPATH
+    foldersearch  LISTFOLDER_FULLPATH
+    if  result  =  0  then
+        MSGSTR  =  "対象一覧フォルダ "#34
+        strconcat  MSGSTR  LISTFOLDER
+        strconcat  MSGSTR  #34" の準備ができていません。"#13#13
+        strconcat  MSGSTR  "確認してください。"
+        messagebox  MSGSTR  MSGTITLE_STR
+        end
+    endif
+
+
+    ; ---- コマンドリストフォルダ (必須) ----
+
+    FOLDER_NAME  =  CMDFOLDER
+    call  SUB_FOLDERPATH
+    foldersearch  FOLDER_FULLPATH
+    if  result  =  0  then
+        MSGSTR  =  "コマンドリストフォルダ "#34
+        strconcat  MSGSTR  CMDFOLDER
+        strconcat  MSGSTR  #34" の準備ができていません。"#13#13
+        strconcat  MSGSTR  "確認してください。"
+        messagebox  MSGSTR  MSGTITLE_STR
+        end
+    endif
+
+
+    ; ---- 対象一覧 (メニュー用) を作成 ----
+
+    CNT  =  -1
+
+    LISTFILE_FINDSTR  =  LISTFOLDER_FULLPATH
+    strconcat  LISTFILE_FINDSTR  "\*.txt"
+
+    findfirst  DHANDLE  LISTFILE_FINDSTR  TMPSTR
+    while  result
+        if  CNT  <  99  then
+            CNT  =  CNT + 1
+            LISTMENU[CNT]  =  TMPSTR
+        endif
+        findnext  DHANDLE  TMPSTR
+    endwhile
+    findclose  DHANDLE
+
+    if  CNT  =  -1  then
+        MSGSTR  =  "対象一覧フォルダにファイルがひとつもありません。"#13#13
+        strconcat  MSGSTR  "確認してください。"
+        messagebox  MSGSTR  MSGTITLE_STR
+        end
+    endif
+
+
+    ; ---- 対象を選択 ----
+
+    MSGSTR  =  "対象を選んでください。"#13#13
+    strconcat  MSGSTR  "終了する場合は[キャンセル]を押してください。"
+    listbox  MSGSTR  MSGTITLE_STR  LISTMENU
+    LISTNUM  =  result
+
+    if  LISTNUM  <  0  then
+        end
+    endif
+    if  LISTNUM  >  CNT  then
+        end
+    endif
+
+    TARGETLIST_FULLPATH  =  LISTFOLDER_FULLPATH
+    strconcat  TARGETLIST_FULLPATH  "\"
+    strconcat  TARGETLIST_FULLPATH  LISTMENU[LISTNUM]
+
+    fileopen  FH_LIST  TARGETLIST_FULLPATH  0  1
+    if  FH_LIST  =  -1  then
+        MSGSTR  =  LISTMENU[LISTNUM]
+        strconcat  MSGSTR  " がオープンできませんでした。"
+        messagebox  MSGSTR  MSGTITLE_STR
+        end
+    endif
+
+
+    ; ---- ログサブフォルダ (日時) を作成 ----
+
+    getdate  LOG_SUBFOLDER  "%Y%m%d_%H%M%S"
+
+    LOGSUBFOLDER_FULLPATH  =  LOGFOLDER_FULLPATH
+    strconcat  LOGSUBFOLDER_FULLPATH  "\"
+    strconcat  LOGSUBFOLDER_FULLPATH  LOG_SUBFOLDER
+
+    foldersearch  LOGSUBFOLDER_FULLPATH
+    if  result  =  0  then
+        foldercreate  LOGSUBFOLDER_FULLPATH
+    endif
+
+
+    ; ======== 対象一覧を1行ずつ処理 ========
+
+    SEQNUM  =  0
+
+    while  1
+
+        filereadln  FH_LIST  TMPSTR
+        if  result  =  1  then
+            break
+        endif
+
+        strtrim  TMPSTR  " "
+
+        EXEC_FLG  =  0
+
+        ; 空行・コメント行(#)は無視
+        strlen  TMPSTR
+        if  result  >  0  then
+
+            strcopy  TMPSTR  1  1  FIRSTCHAR
+            strcompare  FIRSTCHAR  "#"
+
+            if  result  <>  0  then
+
+                EXEC_FLG  =  1
+
+                ; IPアドレス , ホスト名 , コマンドファイル , ユーザ名 , パスワード , 特権パスワード
+                strsplit  TMPSTR  ","  7
+
+                IPADDR     =  groupmatchstr1
+                HOSTNAME   =  groupmatchstr2
+                CMDFILE    =  groupmatchstr3
+                USERNAME   =  groupmatchstr4
+                PASSWD     =  groupmatchstr5
+                ENAPASSWD  =  groupmatchstr6
+
+                strtrim  IPADDR     " "
+                strtrim  HOSTNAME   " "
+                strtrim  CMDFILE    " "
+                strtrim  USERNAME   " "
+                strtrim  PASSWD     " "
+                strtrim  ENAPASSWD  " "
+
+                ; 必須項目チェック
+                strcompare  IPADDR  ""
+                if  result  =  0  then
+                    EXEC_FLG  =  0
+                endif
+
+                strcompare  HOSTNAME  ""
+                if  result  =  0  then
+                    EXEC_FLG  =  0
+                endif
+
+                strcompare  CMDFILE  ""
+                if  result  =  0  then
+                    EXEC_FLG  =  0
+                endif
+
+                ; 未指定ならデフォルト値
+                strcompare  USERNAME  ""
+                if  result  =  0  then
+                    USERNAME  =  USERNAME_DEFAULT
+                endif
+
+                strcompare  PASSWD  ""
+                if  result  =  0  then
+                    PASSWD  =  PASSWD_DEFAULT
+                endif
+
+                strcompare  ENAPASSWD  ""
+                if  result  =  0  then
+                    ENAPASSWD  =  ENAPASSWD_DEFAULT
+                endif
+
+            endif
+
+        endif
+
+
+        if  EXEC_FLG  =  1  then
+
+            ; ---- 実行数が上限なら空くまで待機 ----
+
+            WAIT_FLG  =  0
+            while  WAIT_FLG  =  0
+                call  SUB_COUNTFLAGS
+                if  TERATERMEXEC_CNT  <  TERATERMEXEC_MAX  then
+                    WAIT_FLG  =  1
+                else
+                    mpause  500
+                endif
+            endwhile
+
+            ; ---- 実行フラグを Main 側で先に作成 (Sub の起動待ち中に上限を超えないため) ----
+
+            SEQNUM  =  SEQNUM + 1
+            int2str  SEQNUM_STR  SEQNUM
+
+            FLGFILE_FULLPATH  =  FLGFOLDER_FULLPATH
+            strconcat  FLGFILE_FULLPATH  "\"
+            strconcat  FLGFILE_FULLPATH  SEQNUM_STR
+            strconcat  FLGFILE_FULLPATH  ".txt"
+
+            fileopen  FH_TMP  FLGFILE_FULLPATH  0  0
+            if  FH_TMP  =  -1  then
+                MSGSTR  =  "実行フラグファイルの生成に失敗しました。"#13
+                strconcat  MSGSTR  IPADDR
+                messagebox  MSGSTR  MSGTITLE_STR
+            else
+                fileclose  FH_TMP
+
+                ; ---- Sub (本ファイル) を起動 ----
+                ; param1 本ファイル / 2 IP / 3 ホスト名 / 4 フラグ:連番 / 5 ログ:サブフォルダ
+                ;        6 コマンド:ファイル / 7 ユーザ / 8 パスワード / 9 特権パスワード
+
+                CMDLINE  =  ""
+                strconcat  CMDLINE  #34
+                strconcat  CMDLINE  TTPMACRO_EXEC
+                strconcat  CMDLINE  #34
+
+                ARG_STR  =  TTL_FULLPATH
+                call  SUB_ADDARG
+
+                ARG_STR  =  IPADDR
+                call  SUB_ADDARG
+
+                ARG_STR  =  HOSTNAME
+                call  SUB_ADDARG
+
+                ARG_STR  =  FLGFOLDER
+                strconcat  ARG_STR  ":"
+                strconcat  ARG_STR  SEQNUM_STR
+                call  SUB_ADDARG
+
+                ARG_STR  =  LOGFOLDER
+                strconcat  ARG_STR  ":"
+                strconcat  ARG_STR  LOG_SUBFOLDER
+                call  SUB_ADDARG
+
+                ARG_STR  =  CMDFOLDER
+                strconcat  ARG_STR  ":"
+                strconcat  ARG_STR  CMDFILE
+                call  SUB_ADDARG
+
+                ARG_STR  =  USERNAME
+                call  SUB_ADDARG
+
+                ARG_STR  =  PASSWD
+                call  SUB_ADDARG
+
+                ARG_STR  =  ENAPASSWD
+                call  SUB_ADDARG
+
+                exec  CMDLINE  "show"  0
+
+                mpause  500
+            endif
+
+        endif
+
+    endwhile
+
+    fileclose  FH_LIST
+
+
+    ; ---- 全 Sub の終了待ち ----
+
+    WAIT_FLG  =  0
+    while  WAIT_FLG  =  0
+        call  SUB_COUNTFLAGS
+        if  TERATERMEXEC_CNT  =  0  then
+            WAIT_FLG  =  1
+        else
+            mpause  500
+        endif
+    endwhile
+
+    mpause  1000
+    messagebox  "終了しました"  MSGTITLE_STR
+
+end
+
+
+
+; ##########################################################################
+;  SUB
+; ##########################################################################
+:SUB_MODE
+
+    ; Main から渡された引数
+    ;   param1 : 本マクロ
+    ;   param2 : IPアドレス
+    ;   param3 : ホスト名 (ログファイル名に使用)
+    ;   param4 : フラグフォルダ:連番
+    ;   param5 : ログフォルダ:ログサブフォルダ
+    ;   param6 : コマンドフォルダ:コマンドファイル
+    ;   param7 : ユーザ名
+    ;   param8 : パスワード
+    ;   param9 : 特権パスワード
+
+    IPADDRESS    =  param2
+    LOGFILENAME  =  param3
+
+    USERNAME_STR   =  param7
+    PASSWORD_STR   =  param8
+    ENAPASSWD_STR  =  param9
+
+    LOG_OPENED      =  0    ; ログを開いている間 1
+    CMDFILE_OPENED  =  0    ; コマンドファイルを開いている間 1
+    ERRMSG_STR      =  "？？？"
+    CMDFILE         =  ""
+
+    ; ---- フラグファイル (Main が作成済み) ----
+
+    strsplit  param4  ":"  2
+    FLGFOLDER   =  groupmatchstr1
+    SEQNUM_STR  =  groupmatchstr2
+
+    FLGFILE_FULLPATH  =  CURDIR_FULLPATH
+    strconcat  FLGFILE_FULLPATH  FLGFOLDER
+    strconcat  FLGFILE_FULLPATH  "\"
+    strconcat  FLGFILE_FULLPATH  SEQNUM_STR
+    strconcat  FLGFILE_FULLPATH  ".txt"
+
+    ; ---- ログ/エラーファイル名 ----
+
+    strsplit  param5  ":"  2
+    LOGFOLDER      =  groupmatchstr1
+    LOG_SUBFOLDER  =  groupmatchstr2
+
+    LOGFILE_TMP_FULLPATH  =  CURDIR_FULLPATH
+    strconcat  LOGFILE_TMP_FULLPATH  LOGFOLDER
+    strconcat  LOGFILE_TMP_FULLPATH  "\"
+    strconcat  LOGFILE_TMP_FULLPATH  LOG_SUBFOLDER
+    strconcat  LOGFILE_TMP_FULLPATH  "\"
+    strconcat  LOGFILE_TMP_FULLPATH  LOGFILENAME
+    strconcat  LOGFILE_TMP_FULLPATH  "("
+    strconcat  LOGFILE_TMP_FULLPATH  IPADDRESS
+    strconcat  LOGFILE_TMP_FULLPATH  ")"
+
+    ERRFILE_FULLPATH  =  LOGFILE_TMP_FULLPATH
+    strconcat  ERRFILE_FULLPATH  "_ERROR(SEQ_"
+    strconcat  ERRFILE_FULLPATH  SEQNUM_STR
+    strconcat  ERRFILE_FULLPATH  ").log"
+
+    ; ---- コマンドリストファイル ----
+
+    strsplit  param6  ":"  2
+    CMDFOLDER  =  groupmatchstr1
+    CMDFILE    =  groupmatchstr2
+
+    CMDFILE_FULLPATH  =  CURDIR_FULLPATH
+    strconcat  CMDFILE_FULLPATH  CMDFOLDER
+    strconcat  CMDFILE_FULLPATH  "\"
+    strconcat  CMDFILE_FULLPATH  CMDFILE
+
+    filesearch  CMDFILE_FULLPATH
+    if  result  =  0  then
+        ERROR_CODE  =  10
+        ERRMSG_STR  =  "コマンドリストファイルがありません"
+        goto  ERROR_EXIT
+    endif
+
+
+    ; ---- 接続 ----
+
+    strconcat  CONNECT_OPT  " /user="
+    strconcat  CONNECT_OPT  USERNAME_STR
+    strconcat  CONNECT_OPT  " /passwd="
+    strconcat  CONNECT_OPT  PASSWORD_STR
+    strconcat  CONNECT_OPT  " "
+    strconcat  CONNECT_OPT  TIMEOUT_OPT
+    strconcat  CONNECT_OPT  " "
+
+    CONNECT_ARG  =  IPADDRESS
+    strconcat  CONNECT_ARG  CONNECT_OPT
+
+    connect  CONNECT_ARG
+
+    if  result  <>  2  then
+        ERROR_CODE  =  30
+        ERRMSG_STR  =  "リモート接続(SSH)に失敗しました"
+        goto  ERROR_EXIT
+    endif
+
+
+    ; ---- ログイン (SSH では通常すぐプロンプトが来る) ----
+
+    timeout  =  LOGIN_TIMEOUT
+
+    PROMPT_TYPE  =  0    ; 1:Cisco(>)  2:IX(#)  3:QX(<)
+
+    while  1
+
+        wait  "Username:"  "Password:"  ">"  "#"  "<"
+
+        if  result  =  0  then
+            ERROR_CODE  =  40
+            ERRMSG_STR  =  "ログインまたはパスワード入力でタイムアウトしました"
+            goto  ERROR_EXIT
+
+        elseif  result  =  1  then
+            mpause  500
+            sendln  USERNAME_STR
+
+        elseif  result  =  2  then
+            mpause  500
+            sendln  PASSWORD_STR
+
+        else
+            PROMPT_TYPE  =  result - 2    ; 3,4,5 -> 1,2,3
+            break
+        endif
+
+    endwhile
+
+
+    ; ---- プロンプトからホスト名を取得 ----
+
+    mpause  500
+    sendln  ""
+
+    if  PROMPT_TYPE  =  2  then
+        SCAN_CHAR  =  "#"
+    else
+        SCAN_CHAR  =  ">"
+    endif
+
+    ; プロンプト文字を含む行が来るまで最大3行読む
+    TMP_POS  =  0
+    PROMPT_TRY  =  0
+
+    while  TMP_POS  =  0
+
+        recvln
+        if  result  =  0  then
+            ERROR_CODE  =  50
+            ERRMSG_STR  =  "ログイン後のプロンプト待ちでタイムアウトしました"
+            goto  ERROR_EXIT
+        endif
+
+        TMP_STR  =  inputstr
+        strscan  TMP_STR  SCAN_CHAR
+        TMP_POS  =  result
+
+        PROMPT_TRY  =  PROMPT_TRY + 1
+        if  TMP_POS  =  0  then
+            if  PROMPT_TRY  >=  3  then
+                ERROR_CODE  =  60
+                ERRMSG_STR  =  "ログイン後のプロンプト文字列取得に失敗しました"
+                goto  ERROR_EXIT
+            endif
+        endif
+
+    endwhile
+
+    if  PROMPT_TYPE  =  3  then
+
+        ; QX:  <host>  /  [host]  /  [host-
+        TMP_N  =  TMP_POS - 2
+        strcopy  TMP_STR  2  TMP_N  PROMPT_STR
+
+        PROMPT_STR1  =  "<"
+        strconcat  PROMPT_STR1  PROMPT_STR
+        strconcat  PROMPT_STR1  ">"
+
+        PROMPT_STR2  =  "["
+        strconcat  PROMPT_STR2  PROMPT_STR
+        PROMPT_STR3  =  PROMPT_STR2
+        strconcat  PROMPT_STR2  "]"
+        strconcat  PROMPT_STR3  "-"
+
+    else
+
+        ; Cisco / IX:  host>  host#  host(
+        TMP_N  =  TMP_POS - 1
+        strcopy  TMP_STR  1  TMP_N  PROMPT_STR
+
+        PROMPT_STR1  =  PROMPT_STR
+        PROMPT_STR2  =  PROMPT_STR
+        PROMPT_STR3  =  PROMPT_STR
+        strconcat  PROMPT_STR1  ">"
+        strconcat  PROMPT_STR2  "#"
+        strconcat  PROMPT_STR3  "("
+
+    endif
+
+    mpause  500
+
+
+    ; ---- 特権モードへ移行 ----
+
+    if  PROMPT_TYPE  =  1  then
+
+        ; Cisco
+        sendln  "enable"
+        wait  "Password:"
+        if  result  =  0  then
+            ERROR_CODE  =  90
+            ERRMSG_STR  =  "特権モード移行でタイムアウトしました"
+            goto  ERROR_EXIT
+        endif
+
+        mpause  500
+        sendln  ENAPASSWD_STR
+
+        wait  PROMPT_STR2  PROMPT_STR1  "Password:"
+        if  result  =  0  then
+            ERROR_CODE  =  100
+            ERRMSG_STR  =  "特権モードパスワード入力でタイムアウトしました"
+            goto  ERROR_EXIT
+        elseif  result  >=  2  then
+            ERROR_CODE  =  110
+            ERRMSG_STR  =  "特権モードに移行できませんでした"
+            goto  ERROR_EXIT
+        endif
+
+        sendln  "terminal length 0"
+        wait  PROMPT_STR2
+        if  result  =  0  then
+            ERROR_CODE  =  120
+            ERRMSG_STR  =  "特権モード移行後のコマンド入力でタイムアウトしました"
+            goto  ERROR_EXIT
+        endif
+
+    elseif  PROMPT_TYPE  =  2  then
+
+        ; IX
+        sendln  "enable-config"
+        wait  PROMPT_STR3
+        if  result  =  0  then
+            ERROR_CODE  =  90
+            ERRMSG_STR  =  "コンフィグモード移行でタイムアウトしました"
+            goto  ERROR_EXIT
+        endif
+
+        mpause  500
+        sendln  "terminal length 0"
+        wait  PROMPT_STR3
+        if  result  =  0  then
+            ERROR_CODE  =  120
+            ERRMSG_STR  =  "コンフィグモード移行後のコマンド入力でタイムアウトしました"
+            goto  ERROR_EXIT
+        endif
+
+    elseif  PROMPT_TYPE  =  3  then
+
+        ; QX
+        sendln  "screen-length disable"
+        wait  PROMPT_STR1
+        if  result  =  0  then
+            ERROR_CODE  =  90
+            ERRMSG_STR  =  "スクリーン出力制御の無効化でタイムアウトしました"
+            goto  ERROR_EXIT
+        endif
+
+        mpause  500
+        sendln  "system-view"
+        wait  PROMPT_STR2
+        if  result  =  0  then
+            ERROR_CODE  =  120
+            ERRMSG_STR  =  "system-view移行後のコマンド入力でタイムアウトしました"
+            goto  ERROR_EXIT
+        endif
+
+    endif
+
+
+    ; ---- 開始準備 ----
+
+    sendln  "show clock"
+    wait  "Sun"  "Mon"  "Tue"  "Wed"  "Thu"  "Fri"  "Sat"
+    if  result  =  0  then
+        ERROR_CODE  =  130
+        ERRMSG_STR  =  "開始準備のコマンド入力でタイムアウトしました"
+        goto  ERROR_EXIT
+    endif
+
+
+    ; ---- ログ開始 (ファイル名が重複したら連番を付ける / リトライ回数に上限あり) ----
+
+    LOGOPEN_RETRY  =  0
+    LOGOPEN_FLG    =  1
+
+    while  LOGOPEN_FLG  <>  0
+
+        CNT  =  1
+
+        TMPSTR  =  LOGFILE_TMP_FULLPATH
+        strconcat  TMPSTR  ".log"
+
+        while  1
+            filesearch  TMPSTR
+            if  result  =  0  then
+                LOGFILE_FULLPATH  =  TMPSTR
+                break
+            endif
+
+            CNT  =  CNT + 1
+            int2str  CNT_STR  CNT
+
+            TMPSTR  =  LOGFILE_TMP_FULLPATH
+            strconcat  TMPSTR  "("
+            strconcat  TMPSTR  CNT_STR
+            strconcat  TMPSTR  ").log"
+        endwhile
+
+        logopen  LOGFILE_FULLPATH  1  1
+        LOGOPEN_FLG  =  result
+
+        if  LOGOPEN_FLG  <>  0  then
+            LOGOPEN_RETRY  =  LOGOPEN_RETRY + 1
+            if  LOGOPEN_RETRY  >=  RETRY_MAX  then
+                ERROR_CODE  =  135
+                ERRMSG_STR  =  "ログファイルのオープンに失敗しました"
+                goto  ERROR_EXIT
+            endif
+            mpause  1000
+        endif
+
+    endwhile
+
+    LOG_OPENED  =  1
+    mpause  500
+
+    flushrecv
+    sendln  ""
+    wait  PROMPT_STR2  PROMPT_STR3
+    if  result  =  0  then
+        ERROR_CODE  =  131
+        ERRMSG_STR  =  "ログ設定後にタイムアウトしました"
+        goto  ERROR_EXIT
+    endif
+
+
+    ; ---- コマンドリストを開く ----
+
+    fileopen  FHANDLE  CMDFILE_FULLPATH  0  1
+    if  FHANDLE  =  -1  then
+        ERROR_CODE  =  140
+        ERRMSG_STR  =  "コマンドリストファイルのオープンに失敗しました"
+        goto  ERROR_EXIT
+    endif
+    CMDFILE_OPENED  =  1
+
+
+    ; ---- コマンド送信ループ ----
+
+    timeout  =  CMD_TIMEOUT
+
+    while  1
+
+        filereadln  FHANDLE  BUF_STR
+        if  result  =  1  then
+            break
+        endif
+
+        strtrim  BUF_STR  " "
+
+        strlen  BUF_STR
+        if  result  >  0  then
+
+            strcopy  BUF_STR  1  1  FIRSTCHAR
+            strcompare  FIRSTCHAR  "#"
+
+            if  result  <>  0  then
+
+                flushrecv
+                sendln  BUF_STR
+                wait  PROMPT_STR1  PROMPT_STR2  PROMPT_STR3
+
+                if  result  =  0  then
+                    ERROR_CODE  =  150
+                    ERRMSG_STR  =  "コマンド実行中にタイムアウトしました: "
+                    strconcat  ERRMSG_STR  BUF_STR
+                    goto  ERROR_EXIT
+                endif
+
+            endif
+
+        endif
+
+        mpause  500
+
+    endwhile
+
+    timeout  =  LOGIN_TIMEOUT
+
+    fileclose  FHANDLE
+    CMDFILE_OPENED  =  0
+
+    mpause  1000
+
+
+    ; ---- ログクローズ ----
+
+    logclose
+    LOG_OPENED  =  0
+    mpause  500
+
+
+    ; ---- 実行フラグ削除 (リトライ付き) ----
+
+    call  SUB_DELFLAG
+    if  DELFLAG_NG  =  1  then
+        ERROR_CODE  =  210
+        ERRMSG_STR  =  "実行フラグファイル削除に失敗しました"
+        goto  ERROR_EXIT
+    endif
+
+
+    ; ---- 切断 ----
+
+    sendln  "exit"
+    mpause  500
+
+    testlink
+    if  result  <>  0  then
+        closett
+    endif
+
+end
+
+
+; ==========================================================================
+;  エラー処理 (ERROR_CODE / ERRMSG_STR を設定して goto ERROR_EXIT)
+; ==========================================================================
+:ERROR_EXIT
+
+    if  CMDFILE_OPENED  =  1  then
+        fileclose  FHANDLE
+        CMDFILE_OPENED  =  0
+    endif
+
+    if  LOG_OPENED  =  1  then
+        mpause  500
+        logclose
+        LOG_OPENED  =  0
+        mpause  500
+    endif
+
+    int2str  ERR_STR  ERROR_CODE
+
+    ; パスワード類はエラーファイルに書き出さない
+    MSGSTR  =  "ERROR CODE    : "
+    strconcat  MSGSTR  ERR_STR
+    strconcat  MSGSTR  " ("
+    strconcat  MSGSTR  ERRMSG_STR
+    strconcat  MSGSTR  ")"
+    strconcat  MSGSTR  #13#10
+    strconcat  MSGSTR  "SEQUENCE No.  : "
+    strconcat  MSGSTR  SEQNUM_STR
+    strconcat  MSGSTR  #13#10
+    strconcat  MSGSTR  "IP ADDRESS    : "
+    strconcat  MSGSTR  IPADDRESS
+    strconcat  MSGSTR  #13#10
+    strconcat  MSGSTR  "LOG FILE      : "
+    strconcat  MSGSTR  LOGFILENAME
+    strconcat  MSGSTR  #13#10
+    strconcat  MSGSTR  "COMMAND LIST  : "
+    strconcat  MSGSTR  CMDFILE
+    strconcat  MSGSTR  #13#10
+    strconcat  MSGSTR  "USER NAME     : "
+    strconcat  MSGSTR  USERNAME_STR
+    strconcat  MSGSTR  #13#10
+
+    fileopen  FHANDLE2  ERRFILE_FULLPATH  1  0
+    if  FHANDLE2  <>  -1  then
+        filewrite  FHANDLE2  MSGSTR
+        fileclose  FHANDLE2
+    endif
+
+    mpause  1000
+
+    call  SUB_DELFLAG
+
+    testlink
+    if  result  <>  0  then
+        closett
+    endif
+
+end
+
+
+
+; ##########################################################################
+;  サブルーチン (call / return)
+; ##########################################################################
+
+; ---- 基準フォルダ CURDIR_FULLPATH と PARAM1_ABS を求める ----
+:SUB_GETBASEDIR
+
+    ; param1 が絶対パス (X:\... または \\server\...) か判定
+    PARAM1_ABS  =  0
+    strlen  param1
+    TMP_LEN  =  result
+
+    if  TMP_LEN  >=  3  then
+        strcopy  param1  2  1  TMP_CH
+        strcompare  TMP_CH  ":"
+        if  result  =  0  then
+            PARAM1_ABS  =  1
+        endif
+
+        strcopy  param1  1  2  TMP_CH
+        strcompare  TMP_CH  "\\"
+        if  result  =  0  then
+            PARAM1_ABS  =  1
+        endif
+    endif
+
+    CURDIR_FULLPATH  =  ""
+
+    ; 絶対パスなら、最後の "\" の手前までをフォルダとする
+    if  PARAM1_ABS  =  1  then
+        TMP_POS  =  TMP_LEN
+        while  TMP_POS  >  0
+            strcopy  param1  TMP_POS  1  TMP_CH
+            strcompare  TMP_CH  "\"
+            if  result  =  0  then
+                break
+            endif
+            TMP_POS  =  TMP_POS - 1
+        endwhile
+
+        if  TMP_POS  >  1  then
+            TMP_POS  =  TMP_POS - 1
+            strcopy  param1  1  TMP_POS  CURDIR_FULLPATH
+        endif
+    endif
+
+    ; 取れなかった場合 (相対パス起動) はカレントディレクトリを使う
+    strlen  CURDIR_FULLPATH
+    if  result  =  0  then
+        getdir  CURDIR_FULLPATH
+    endif
+
+    ; 末尾の "\" を 1 つに揃える (ルート直下では getdir が "\" 付きで返す)
+    strlen  CURDIR_FULLPATH
+    TMP_LEN  =  result
+    strcopy  CURDIR_FULLPATH  TMP_LEN  1  TMP_CH
+    strcompare  TMP_CH  "\"
+    if  result  <>  0  then
+        strconcat  CURDIR_FULLPATH  "\"
+    endif
+
+return
+
+
+; ---- FOLDER_NAME から末尾の "\" を除き、FOLDER_FULLPATH を作る ----
+:SUB_FOLDERPATH
+
+    strlen  FOLDER_NAME
+    TMP_LEN  =  result
+
+    if  TMP_LEN  >  1  then
+        strcopy  FOLDER_NAME  TMP_LEN  1  LASTCHAR
+        strcompare  LASTCHAR  "\"
+        if  result  =  0  then
+            TMP_LEN  =  TMP_LEN - 1
+            strcopy  FOLDER_NAME  1  TMP_LEN  FOLDER_TMP
+            FOLDER_NAME  =  FOLDER_TMP
+        endif
+    endif
+
+    FOLDER_FULLPATH  =  CURDIR_FULLPATH
+    strconcat  FOLDER_FULLPATH  FOLDER_NAME
+
+return
+
+
+; ---- FOLDER_FULLPATH がなければ作成 ----
+:SUB_ENSUREFOLDER
+
+    foldersearch  FOLDER_FULLPATH
+    if  result  =  0  then
+        foldercreate  FOLDER_FULLPATH
+    endif
+
+return
+
+
+; ---- 実行中フラグ数を TERATERMEXEC_CNT に返す ----
+:SUB_COUNTFLAGS
+
+    TERATERMEXEC_CNT  =  0
+
+    findfirst  DHANDLE  FLGFILE_FINDSTR  FNAME_TMP
+    while  result  =  1
+        TERATERMEXEC_CNT  =  TERATERMEXEC_CNT + 1
+        findnext  DHANDLE  FNAME_TMP
+    endwhile
+    findclose  DHANDLE
+
+return
+
+
+; ---- コマンドライン CMDLINE に ARG_STR を "..." で囲んで追加 ----
+:SUB_ADDARG
+
+    strconcat  CMDLINE  " "
+    strconcat  CMDLINE  #34
+    strconcat  CMDLINE  ARG_STR
+    strconcat  CMDLINE  #34
+
+return
+
+
+; ---- 実行フラグ削除 (失敗時はリトライ)。失敗が続いたら DELFLAG_NG = 1 ----
+:SUB_DELFLAG
+
+    DELFLAG_NG  =  0
+    DELRETRY    =  0
+
+    while  1
+
+        filesearch  FLGFILE_FULLPATH
+        if  result  =  0  then
+            break    ; 既にない
+        endif
+
+        filedelete  FLGFILE_FULLPATH
+        if  result  =  0  then
+            break
+        endif
+
+        DELRETRY  =  DELRETRY + 1
+        if  DELRETRY  >=  RETRY_MAX  then
+            DELFLAG_NG  =  1
+            break
+        endif
+
+        mpause  1000
+
+    endwhile
+
+return
